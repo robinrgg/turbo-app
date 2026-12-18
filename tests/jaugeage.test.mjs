@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import { inlineScripts, loadFunctions } from './helpers.mjs';
 
 const src = inlineScripts('apps/jaugeage/index.html');
+// Constantes de calcul lues dans le code de l'app (pas de valeur dupliquée dans les tests)
+const constante = nom => parseFloat(new RegExp(`const ${nom} = ([0-9.]+);`).exec(src)[1]);
+const FACTEUR_FOND = constante('FACTEUR_FOND'), KR_DEFAUT = constante('KR_DEFAUT');
 const ctx = loadFunctions(src,
-  ['near', 'meanVelocity', 'computeAll', 'surroundingCompleteIdx', 'computeUncertaintyISO748']);
+  ['near', 'meanVelocity', 'computeAll', 'surroundingCompleteIdx', 'computeUncertaintyISO748',
+   'migreCoeffRive', 'pchip'], { FACTEUR_FOND, KR_DEFAUT });
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${a} ≠ ${b}`);
 
 const P = (z_rel, v) => ({ z_rel, v });
 const vert = (abscisse, profondeur, points = [], extra = {}) =>
   ({ id: 'v' + abscisse, abscisse, profondeur, isBord: false, isBathy: false, coeffRive: null, points, ...extra });
-const bord = (abscisse, coeffRive = 0.67) => vert(abscisse, 0, [], { isBord: true, coeffRive });
+const bord = (abscisse, coeffRive = KR_DEFAUT) => vert(abscisse, 0, [], { isBord: true, coeffRive });
 const run = verticales => { ctx.state = { verticales }; return ctx.computeAll(); };
 
 test('vitesse moyenne : méthodes à 1, 2, 3, 5 et 6 points (ISO 748)', () => {
@@ -21,9 +25,16 @@ test('vitesse moyenne : méthodes à 1, 2, 3, 5 et 6 points (ISO 748)', () => {
   close(ctx.meanVelocity([P(0, 1), P(0.2, 1), P(0.4, 1), P(0.6, 1), P(0.8, 1), P(1, 1)]), 1);
 });
 
-test('vitesse moyenne : profil quelconque intégré par trapèzes (0 au fond)', () => {
-  // points à 0,5 et 1 : v=0 ajouté au fond → aire = 0,5·0,5/2 + 0,5·(0,5+1)/2
-  close(ctx.meanVelocity([P(0.5, 0.5), P(1, 1)]), 0.125 + 0.375);
+test('vitesse moyenne : points hors gabarit intégrés par trapèzes avec facteur de fond (DEPJAU)', () => {
+  assert.equal(FACTEUR_FOND, 0.8);
+  // points à 0,5 et 1 : fond = 0,5 × 0,5 × 0,8 ; entre les points = 0,5 × (0,5 + 1) / 2
+  close(ctx.meanVelocity([P(0.5, 0.5), P(1, 1)]), 0.5 * 0.5 * 0.8 + 0.375);
+  // 1 point hors 0,4 H : fond 0,2 × 0,8 + surface 0,8 (vitesse maintenue)
+  close(ctx.meanVelocity([P(0.2, 1)]), 0.2 * 0.8 + 0.8);
+  // point au fond : pas de tranche de fond
+  close(ctx.meanVelocity([P(0, 0.2), P(0.5, 1)]), 0.5 * (0.2 + 1) / 2 + 0.5 * 1);
+  // DEPJAU 4.1.0, La Boivre 1, verticale à 1,6 m (points à 0,5 et 0,95 H) : 0,176 m/s
+  close(ctx.meanVelocity([P(0.5, 0.203), P(0.95, 0.143)]), 0.203 * 0.5 * 0.8 + 0.45 * (0.203 + 0.143) / 2 + 0.05 * 0.143);
   close(ctx.meanVelocity([]), 0);
   close(ctx.meanVelocity([P(NaN, 1)]), 0);
 });
@@ -40,10 +51,34 @@ test('verticales saisies dans le désordre : triées par abscisse', () => {
   close(r.Q, 3);
 });
 
-test('bord : vitesse = coefficient de rive × verticale adjacente', () => {
-  const r = run([{ ...bord(0, 0.5), profondeur: 0.5 }, vert(1, 1, [P(0.4, 2)]), bord(2)]);
-  close(r.verts[0].V_moy, 1);
-  close(r.verts[2].V_moy, 0.67 * 2);
+test('bord : vitesse = (2·k_r - 1) × verticale adjacente (Moulinet, éq. 2.4)', () => {
+  assert.equal(KR_DEFAUT, 0.86);
+  const r = run([{ ...bord(0, 0.8), profondeur: 0.5 }, vert(1, 1, [P(0.4, 2)]), bord(2)]);
+  close(r.verts[0].V_moy, 0.6 * 2);
+  close(r.verts[2].V_moy, 0.72 * 2);
+});
+
+test('débit identique à Moulinet : berge de 0,5 m de profondeur, k_r = 0,86', () => {
+  // Moulinet : bord = (1 - 0) × 0,5 × 0,5 m × 0,72 × 2 m/s = 0,36 ; verticale = 1 m × 1 m × 2 m/s = 2
+  const r = run([{ ...bord(0), profondeur: 0.5 }, vert(1, 1, [P(0.4, 2)]), bord(2)]);
+  close(r.Q, 2.36);
+});
+
+test('migration des anciens coefficients de rive vers k_r', () => {
+  close(ctx.migreCoeffRive(0.67), 0.80);
+  close(ctx.migreCoeffRive(0.86), 0.86);
+  close(ctx.migreCoeffRive(0.91), 0.91);
+  close(ctx.migreCoeffRive(null), KR_DEFAUT);
+});
+
+test('profil en travers : spline monotone passant par les nœuds, sans dépassement', () => {
+  const xs = [0, 1, 2, 3, 4], ys = [0, 0.2, 1, 1, 0.3];
+  const f = ctx.pchip(xs, ys);
+  xs.forEach((x, i) => close(f(x), ys[i]));
+  for (let x = 0; x <= 4; x += 0.01) {
+    const i = Math.min(3, Math.floor(x));
+    assert.ok(f(x) >= Math.min(ys[i], ys[i + 1]) - 1e-12 && f(x) <= Math.max(ys[i], ys[i + 1]) + 1e-12, `x=${x}`);
+  }
 });
 
 test('verticale bathymétrique : Froude interpolé, nul sans encadrement', () => {

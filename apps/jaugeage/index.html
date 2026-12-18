@@ -296,6 +296,15 @@ button.btn.full { width: 100%; }
   padding: 6px; border: 1px solid var(--border);
 }
 .viz-wrap svg { width: 100%; display: block; }
+.viz-controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.viz-controls label {
+  display: flex; flex-direction: column; gap: 3px; flex: 1 1 130px;
+  font-size: 10px; color: var(--txt-mute); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 500;
+}
+.viz-controls select {
+  background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+  padding: 6px 8px; min-height: 36px; font-size: 13px; text-transform: none; letter-spacing: 0;
+}
 
 .archive-list { display: flex; flex-direction: column; gap: 6px; }
 .archive-item {
@@ -460,9 +469,26 @@ button.btn.full { width: 100%; }
   <section class="card">
     <header><span class="title"><span class="accent-bar"></span>Profil en travers</span></header>
     <div class="body">
+      <div class="viz-controls" id="vizControls">
+        <label>Interpolation
+          <select class="mono" data-pref="interp" onchange="setVizPref('interp', this.value)">
+            <option value="spline">Spline</option>
+            <option value="lineaire">Linéaire</option>
+          </select>
+        </label>
+        <label>Isodromes
+          <select class="mono" data-pref="nIso" onchange="setVizPref('nIso', this.value)">
+            <option value="0">Continu</option>
+            <option value="3">3</option><option value="4">4</option><option value="5">5</option>
+            <option value="6">6</option><option value="8">8</option><option value="10">10</option>
+            <option value="12">12</option><option value="15">15</option><option value="20">20</option>
+          </select>
+        </label>
+      </div>
       <div class="viz-wrap">
         <svg id="viz" preserveAspectRatio="xMidYMid meet"></svg>
       </div>
+      <div class="hint">Affichage seul : l'interpolation et les isodromes ne modifient pas le débit calculé.</div>
     </div>
   </section>
 
@@ -544,6 +570,13 @@ button.btn.full { width: 100%; }
 const STORAGE_KEY = 'jaugeage_current_v2';
 const ARCHIVE_KEY = 'jaugeage_archive_v2';
 
+/* Paramètres de calcul
+   - FACTEUR_FOND : méthode des trapèzes (points hors gabarit ISO), la tranche entre le fond
+     et le point le plus bas vaut v_bas × h_bas × FACTEUR_FOND (DEPJAU 4.1.0, valeur par défaut).
+   - KR_DEFAUT : coefficient de rive k_r par défaut de Moulinet (m = 6, k_r = m/(m+1)). */
+const FACTEUR_FOND = 0.8;
+const KR_DEFAUT = 0.86;
+
 const defaultMeta = () => ({
   date: new Date().toISOString().slice(0,10),
   heure: new Date().toTimeString().slice(0,5),
@@ -557,9 +590,10 @@ const newVerticale = (abscisse = 0, isBord = false) => ({
   profondeur: isBord ? 0 : '',
   isBord: isBord,
   isBathy: false,                       // verticale bathymétrique (profondeur seule, vitesse interpolée par Froude)
-  coeffRive: isBord ? 0.67 : null,      // coefficient de rive (berge naturelle 0,67 par défaut)
+  coeffRive: isBord ? KR_DEFAUT : null, // coefficient de rive k_r (Moulinet : 0,86 par défaut)
+  krMoulinet: true,                     // coefficient exprimé dans la convention Moulinet (k_r)
   pointsMode: 'auto',
-  points: []                            // les bords n'ont plus de points : leur vitesse est calculée par α·V_proche
+  points: []                            // les bords n'ont pas de points : V_bord = (2·k_r - 1)·V_adjacente
 });
 
 let state = { meta: defaultMeta(), verticales: [], expandedVertId: null };
@@ -657,7 +691,7 @@ function meanVelocity(points) {
   if (valid.length === 0) return 0;
   const sorted = [...valid].sort((a,b) => a.z_rel - b.z_rel);
   const n = sorted.length;
-  if (n === 1) return sorted[0].v;
+  if (n === 1 && near(sorted[0].z_rel, 0.4)) return sorted[0].v;
   if (n === 2 && near(sorted[0].z_rel, 0.2) && near(sorted[1].z_rel, 0.8)) {
     return (sorted[0].v + sorted[1].v) / 2;
   }
@@ -673,14 +707,17 @@ function meanVelocity(points) {
     // ISO 748:2021 §7.1.4.3.6 (éq. 10), symétrique (1, 2, 2, 2, 2, 1)
     return (sorted[0].v + 2*sorted[1].v + 2*sorted[2].v + 2*sorted[3].v + 2*sorted[4].v + sorted[5].v) / 10;
   }
-  let z = sorted.map(p => p.z_rel);
-  let v = sorted.map(p => p.v);
-  if (z[0] > 0.001) { z = [0, ...z]; v = [0, ...v]; }
-  if (z[z.length-1] < 0.999) { z = [...z, 1]; v = [...v, v[v.length-1]]; }
-  let integ = 0;
-  for (let i = 0; i < z.length - 1; i++) {
+  /* Points hors gabarit : méthode des trapèzes (DEPJAU 4.1.0, CalculateurDébitVerticale)
+     - fond : v_bas × z_bas × FACTEUR_FOND (et non une vitesse nulle imposée au fond) ;
+     - entre deux points : trapèzes ;
+     - surface : vitesse du point le plus haut maintenue jusqu'à la surface. */
+  const z = sorted.map(p => p.z_rel);
+  const v = sorted.map(p => p.v);
+  let integ = v[0] * Math.max(0, z[0]) * FACTEUR_FOND;
+  for (let i = 0; i < n - 1; i++) {
     integ += (v[i] + v[i+1]) / 2 * (z[i+1] - z[i]);
   }
+  integ += v[n-1] * Math.max(0, 1 - z[n-1]);
   return integ;
 }
 
@@ -692,6 +729,7 @@ function computeAll() {
       abscisse: parseFloat(v.abscisse),
       profondeur: parseFloat(v.profondeur) || 0,
       coeffRive: (v.coeffRive !== null && v.coeffRive !== undefined && v.coeffRive !== '') ? parseFloat(v.coeffRive) : null,
+      hasVit: (v.points || []).some(p => !isNaN(parseFloat(p.v)) && !isNaN(parseFloat(p.z_rel))),
       V_mes: meanVelocity((v.points || []).map(p => ({
         z_rel: parseFloat(p.z_rel), v: parseFloat(p.v)
       }))),
@@ -702,7 +740,6 @@ function computeAll() {
 
   /* Calcul des V_moy effectives selon le type de verticale */
   const g = 9.81;
-  const isComplete = (v) => !v.isBord && !v.isBathy && v.V_mes > 0;
 
   /* On résout d'abord les verticales mesurées (pour qu'elles aient V_moy), puis les bathy, puis les bords */
   verts.forEach(v => { if (!v.isBord && !v.isBathy) v.V_moy = v.V_mes; });
@@ -729,14 +766,15 @@ function computeAll() {
 
   verts.forEach((v, i) => {
     if (!v.isBord) return;
-    /* Bord : V_bord = α × V_verticale_immédiatement_adjacente_dans_le_transect
-       (modèle Moulinet INRAE - utilise verticals[1] pour le bord gauche et
-       verticals[n-2] pour le bord droit, qu'elle soit complète ou bathymétrique). */
-    const alpha = v.coeffRive !== null ? v.coeffRive : 0.67;
+    /* Bord : V_bord = (2·k_r - 1) × V_adjacente (Moulinet, documentation "Formules" éq. 2.4,
+       méthode du logiciel Bareme). V_adjacente = verticale immédiatement voisine dans le
+       transect (verticals[1] à gauche, verticals[n-2] à droite), complète ou bathymétrique.
+       La surface du bord vaut (x_adj - x_bord)/2 × profondeur de rive (section médiane). */
+    const kr = v.coeffRive !== null && !isNaN(v.coeffRive) ? v.coeffRive : KR_DEFAUT;
     let adjacent;
     if (i === 0 && verts.length > 1) adjacent = verts[1];
     else if (i === verts.length - 1 && verts.length > 1) adjacent = verts[verts.length - 2];
-    v.V_moy = (adjacent && typeof adjacent.V_moy === 'number') ? alpha * adjacent.V_moy : 0;
+    v.V_moy = (adjacent && typeof adjacent.V_moy === 'number') ? (2 * kr - 1) * adjacent.V_moy : 0;
   });
 
   /* Méthode section médiane ISO 748 §8.1.3 */
@@ -766,10 +804,10 @@ function computeAll() {
 function surroundingCompleteIdx(verts, i) {
   let left = -1, right = -1;
   for (let j = i - 1; j >= 0; j--) {
-    if (!verts[j].isBord && !verts[j].isBathy && verts[j].V_mes > 0) { left = j; break; }
+    if (!verts[j].isBord && !verts[j].isBathy && verts[j].hasVit) { left = j; break; }
   }
   for (let j = i + 1; j < verts.length; j++) {
-    if (!verts[j].isBord && !verts[j].isBathy && verts[j].V_mes > 0) { right = j; break; }
+    if (!verts[j].isBord && !verts[j].isBathy && verts[j].hasVit) { right = j; break; }
   }
   return { left, right };
 }
@@ -837,10 +875,21 @@ function normalizeVerticales(verts) {
     const isExtreme = (x === xMin || x === xMax);
     const noDepth = isNaN(p) || p === 0 || v.profondeur === '' || v.profondeur === null;
     if (isExtreme && noDepth && !v.isBord) {
-      return { ...v, isBord: true, profondeur: 0, points: [], coeffRive: 0.67 };
+      return { ...v, isBord: true, profondeur: 0, points: [], coeffRive: KR_DEFAUT, krMoulinet: true };
     }
+    if (v.isBord && !v.krMoulinet) return { ...v, coeffRive: migreCoeffRive(v.coeffRive), krMoulinet: true };
     return v;
   });
+}
+
+/* Jaugeages enregistrés avant l'alignement sur Moulinet : l'ancien coefficient α multipliait
+   directement V_adjacente (choix 0,67 / 0,86 / 0,91). Correspondance vers k_r (Moulinet) :
+   0,67 (berge inclinée naturelle) -> 0,80 (paroi rugueuse, ISO 748) ; 0,86 et 0,91 conservés. */
+function migreCoeffRive(a) {
+  const x = parseFloat(a);
+  if (isNaN(x)) return KR_DEFAUT;
+  if (near(x, 0.67, 0.005)) return 0.80;
+  return Math.min(1, Math.max(0.5, x));
 }
 
 function autoPointsForDepth(D) {
@@ -978,12 +1027,12 @@ function renderVertDetail(v) {
   /* Bloc spécifique : coefficient de rive (bord uniquement) */
   const bordBlock = v.isBord ? `
     <div class="field">
-      <label>Coefficient de rive α</label>
+      <label>Coefficient de rive k<sub>r</sub></label>
       <select class="mono" onchange="setCoeffRive('${v.id}', this.value)">
-        <option value="0.67" ${near(v.coeffRive, 0.67) ? 'selected' : ''}>0,67 - berge inclinée naturelle</option>
-        <option value="0.86" ${near(v.coeffRive, 0.86) ? 'selected' : ''}>0,86 - intermédiaire</option>
-        <option value="0.91" ${near(v.coeffRive, 0.91) ? 'selected' : ''}>0,91 - paroi verticale lisse</option>
+        ${[[0.80, 'paroi rugueuse (m = 4)'], [0.83, 'm = 5'], [0.86, 'défaut Moulinet (m = 6)'], [0.88, 'm = 7'], [0.91, 'paroi lisse (m = 10)']]
+          .map(([k, t]) => `<option value="${k}" ${near(v.coeffRive, k, 0.005) ? 'selected' : ''}>${k.toFixed(2).replace('.', ',')} - ${t}</option>`).join('')}
       </select>
+      <div class="hint">V<sub>bord</sub> = (2·k<sub>r</sub> - 1) × V de la verticale voisine (Moulinet). Sans effet si la profondeur de rive est nulle.</div>
     </div>
   ` : '';
 
@@ -1089,228 +1138,390 @@ function renderResults() {
   }
   document.getElementById('r_warn').innerHTML = warnings.map(w => `<div class="warn-line">${w}</div>`).join('');
 }
-/* ----- Profil en travers : raster de vitesses interpolées ----- */
+/* ----- Profil en travers : champ de vitesse interpolé et isodromes -----
+   Modèle d'affichage (sans effet sur le débit), inspiré de DEPJAU 4.1.0 :
+   - profil de chaque verticale mesurée, en profondeur normalisée y (0 surface, 1 fond) :
+     surface = vitesse du point le plus haut ; sous le point le plus bas, décroissance
+     vers 0 au fond (v·f à 0,3·y+0,7, v·f² à 0,1·y+0,9, avec f = 0,9 × FACTEUR_FOND) ;
+     linéaire entre les points, ou spline monotone (PCHIP sur v³, comme DEPJAU) ;
+   - entre verticales mesurées, à profondeur normalisée égale : linéaire ou spline monotone ;
+   - entre la dernière verticale mesurée et la rive : V × t^(1/m), t distance relative à la
+     rive, 1/m = (1 - k_r)/k_r (profil de rive de la documentation Moulinet, éq. 2.3) ;
+   - verticales bathymétriques : géométrie du fond seulement. */
 
-// Échelle de bleus (style Blues ColorBrewer)
-function blueScale(t) {
-  if (isNaN(t) || t < 0) return '#f7fbff';
-  t = Math.min(1, t);
+const VIZ_KEY = 'jaugeage_viz_v1';
+const vizPrefs = (() => {
+  const d = { interp: 'spline', nIso: 5 };
+  try { return { ...d, ...JSON.parse(localStorage.getItem(VIZ_KEY) || '{}') }; } catch { return d; }
+})();
+function setVizPref(key, value) {
+  vizPrefs[key] = key === 'nIso' ? parseInt(value, 10) : value;
+  try { localStorage.setItem(VIZ_KEY, JSON.stringify(vizPrefs)); } catch {}
+  renderViz();
+}
+
+// Échelle de bleus (Blues ColorBrewer)
+function blueRGB(t) {
+  if (isNaN(t)) t = 0;
+  t = Math.min(1, Math.max(0, t));
   const stops = [
-    [0.000, [247, 251, 255]],
-    [0.125, [222, 235, 247]],
-    [0.250, [198, 219, 239]],
-    [0.375, [158, 202, 225]],
-    [0.500, [107, 174, 214]],
-    [0.625, [66, 146, 198]],
-    [0.750, [33, 113, 181]],
-    [0.875, [8, 81, 156]],
-    [1.000, [8, 48, 107]]
+    [0.000, [247, 251, 255]], [0.125, [222, 235, 247]], [0.250, [198, 219, 239]],
+    [0.375, [158, 202, 225]], [0.500, [107, 174, 214]], [0.625, [66, 146, 198]],
+    [0.750, [33, 113, 181]],  [0.875, [8, 81, 156]],    [1.000, [8, 48, 107]]
   ];
   for (let i = 0; i < stops.length - 1; i++) {
     if (t <= stops[i+1][0]) {
       const r = (t - stops[i][0]) / (stops[i+1][0] - stops[i][0]);
-      const c = [0, 1, 2].map(k => Math.round(stops[i][1][k] + r * (stops[i+1][1][k] - stops[i][1][k])));
-      return `rgb(${c[0]},${c[1]},${c[2]})`;
+      return [0, 1, 2].map(k => Math.round(stops[i][1][k] + r * (stops[i+1][1][k] - stops[i][1][k])));
     }
   }
-  return '#08306b';
+  return [8, 48, 107];
 }
+const rgbStr = c => `rgb(${c[0]},${c[1]},${c[2]})`;
 
-// Vitesse à profondeur relative z_rel (0=fond, 1=surface) sur une verticale
-function velAtZRel(v, zrel) {
-  if (v.isBord || !v.points || v.points.length === 0) return 0;
-  const sorted = [...v.points]
-    .filter(p => !isNaN(parseFloat(p.v)) && !isNaN(parseFloat(p.z_rel)))
-    .map(p => ({ z_rel: parseFloat(p.z_rel), v: parseFloat(p.v) }))
-    .sort((a, b) => a.z_rel - b.z_rel);
-  if (sorted.length === 0) return 0;
-  let z = sorted.map(p => p.z_rel);
-  let val = sorted.map(p => p.v);
-  // Extrapolation : v=0 au fond, v plateau à la surface
-  if (z[0] > 0.001) { z = [0, ...z]; val = [0, ...val]; }
-  if (z[z.length-1] < 0.999) { z = [...z, 1]; val = [...val, val[val.length-1]]; }
-  if (zrel <= z[0]) return val[0];
-  if (zrel >= z[z.length-1]) return val[val.length-1];
-  for (let i = 0; i < z.length - 1; i++) {
-    if (zrel >= z[i] && zrel <= z[i+1]) {
-      const t = (zrel - z[i]) / (z[i+1] - z[i]);
-      return val[i] + t * (val[i+1] - val[i]);
-    }
-  }
-  return 0;
-}
-
-// Vitesse interpolée à (x, y) où y = profondeur depuis la surface
-// Pour le rendu du champ de vitesse :
-//   - Bords (rive) : pris en compte avec V=0 par condition aux limites physique
-//   - Bathymétriques : ignorés pour l'interpolation horizontale (pas de mesure
-//     ponctuelle ; le calcul Froude au niveau intégré ne donne pas un profil)
-//   - Verticales mesurées : utilisées pleinement
-function velAt(x, y, verts) {
-  if (verts.length < 2) return null;
-  /* Indices encadrant pour la géométrie du fond (toutes verticales) */
-  let iLg = 0, iRg = verts.length - 1;
-  if (x <= verts[0].abscisse) { iLg = 0; iRg = 0; }
-  else if (x >= verts[verts.length-1].abscisse) { iLg = verts.length-1; iRg = verts.length-1; }
+// Spline cubique monotone (Fritsch-Carlson / PCHIP) ; xs strictement croissants
+function pchip(xs, ys) {
+  const n = xs.length;
+  if (n < 2) return x => ys[0];
+  const h = [], d = [];
+  for (let i = 0; i < n - 1; i++) { h.push(xs[i+1] - xs[i]); d.push((ys[i+1] - ys[i]) / h[i]); }
+  const m = new Array(n);
+  if (n === 2) { m[0] = m[1] = d[0]; }
   else {
-    for (let i = 0; i < verts.length - 1; i++) {
-      if (verts[i].abscisse <= x && verts[i+1].abscisse >= x) { iLg = i; iRg = i + 1; break; }
+    for (let i = 1; i < n - 1; i++) {
+      if (d[i-1] * d[i] <= 0) m[i] = 0;
+      else {
+        const w1 = 2 * h[i] + h[i-1], w2 = h[i] + 2 * h[i-1];
+        m[i] = (w1 + w2) / (w1 / d[i-1] + w2 / d[i]);
+      }
+    }
+    const bord = (h0, h1, d0, d1) => {
+      let s = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+      if (Math.sign(s) !== Math.sign(d0)) s = 0;
+      else if (Math.sign(d0) !== Math.sign(d1) && Math.abs(s) > Math.abs(3 * d0)) s = 3 * d0;
+      return s;
+    };
+    m[0] = bord(h[0], h[1], d[0], d[1]);
+    m[n-1] = bord(h[n-2], h[n-3], d[n-2], d[n-3]);
+  }
+  return x => {
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[n-1]) return ys[n-1];
+    let i = 0;
+    while (i < n - 2 && x > xs[i+1]) i++;
+    const t = (x - xs[i]) / h[i], t2 = t * t, t3 = t2 * t;
+    return (2*t3 - 3*t2 + 1) * ys[i] + (t3 - 2*t2 + t) * h[i] * m[i]
+         + (-2*t3 + 3*t2) * ys[i+1] + (t3 - t2) * h[i] * m[i+1];
+  };
+}
+function lineaire(xs, ys) {
+  const n = xs.length;
+  return x => {
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[n-1]) return ys[n-1];
+    let i = 0;
+    while (i < n - 2 && x > xs[i+1]) i++;
+    const t = (x - xs[i]) / (xs[i+1] - xs[i]);
+    return ys[i] + t * (ys[i+1] - ys[i]);
+  };
+}
+
+// Profil de vitesse d'une verticale mesurée : fonction de y = profondeur / D (0 surface, 1 fond)
+function profilVerticale(v, spline) {
+  const pts = (v.points || [])
+    .map(p => ({ y: 1 - parseFloat(p.z_rel), v: parseFloat(p.v) }))
+    .filter(p => !isNaN(p.y) && !isNaN(p.v) && p.y >= 0 && p.y <= 1)
+    .sort((a, b) => a.y - b.y);
+  const ys = [], vs = [];
+  pts.forEach(p => { if (!ys.length || p.y - ys[ys.length-1] > 1e-9) { ys.push(p.y); vs.push(p.v); } });
+  if (!ys.length) return null;
+  if (ys[0] > 0) { ys.unshift(0); vs.unshift(vs[0]); }
+  const yb = ys[ys.length-1], vb = vs[vs.length-1];
+  if (yb < 1) {
+    const f = 0.9 * FACTEUR_FOND;
+    ys.push(yb * 0.3 + 0.7, yb * 0.1 + 0.9, 1);
+    vs.push(vb * f, vb * f * f, 0);
+  }
+  if (spline && ys.length > 2) {
+    const s = pchip(ys, vs.map(x => x * x * x));
+    return y => Math.cbrt(s(y));
+  }
+  return lineaire(ys, vs);
+}
+
+// Grille de vitesses : g[j][i], NaN hors de l'eau ; renvoie aussi la géométrie utile
+function champVitesse(verts, NX, NY, spline) {
+  const xMin = verts[0].abscisse, xMax = verts[verts.length-1].abscisse;
+  const Pmax = Math.max(...verts.map(v => v.profondeur), 0.01);
+  const fondA = lineaire(verts.map(v => v.abscisse), verts.map(v => v.profondeur));
+  const mes = verts.filter(v => !v.isBord && !v.isBathy && v.profondeur > 0)
+    .map(v => ({ x: v.abscisse, prof: profilVerticale(v, spline) }))
+    .filter(m => m.prof);
+  const bordG = verts[0].isBord ? verts[0] : null, bordD = verts[verts.length-1].isBord ? verts[verts.length-1] : null;
+  const expo = b => {
+    const k = b && b.coeffRive !== null && !isNaN(parseFloat(b.coeffRive)) ? parseFloat(b.coeffRive) : KR_DEFAUT;
+    return k >= 1 ? 0 : (1 - k) / k;
+  };
+  const eG = expo(bordG), eD = expo(bordD);
+  const g = [];
+  for (let j = 0; j < NY; j++) g.push(new Float32Array(NX).fill(NaN));
+  if (!mes.length) return { g, Pmax, xMin, xMax };
+  const xsM = mes.map(m => m.x);
+  for (let i = 0; i < NX; i++) {
+    const x = xMin + (i + 0.5) / NX * (xMax - xMin);
+    const D = fondA(x);
+    if (!(D > 0)) continue;
+    for (let j = 0; j < NY; j++) {
+      if (j / NY * Pmax >= D) break;            // maille entièrement sous le fond
+      const y = Math.min(1, (j + 0.5) / NY * Pmax / D);
+      let val;
+      if (x <= xsM[0]) {
+        const larg = xsM[0] - xMin;
+        const t = larg > 0 ? (x - xMin) / larg : 1;
+        val = mes[0].prof(y) * (eG === 0 ? 1 : Math.pow(Math.max(0, t), eG));
+      } else if (x >= xsM[xsM.length-1]) {
+        const larg = xMax - xsM[xsM.length-1];
+        const t = larg > 0 ? (xMax - x) / larg : 1;
+        val = mes[mes.length-1].prof(y) * (eD === 0 ? 1 : Math.pow(Math.max(0, t), eD));
+      } else if (spline && mes.length > 2) {
+        val = pchip(xsM, mes.map(m => m.prof(y)))(x);
+      } else {
+        let k = 0;
+        while (k < xsM.length - 2 && x > xsM[k+1]) k++;
+        const t = (x - xsM[k]) / (xsM[k+1] - xsM[k]);
+        val = mes[k].prof(y) + t * (mes[k+1].prof(y) - mes[k].prof(y));
+      }
+      g[j][i] = Math.max(0, val);
     }
   }
-  const vLg = verts[iLg], vRg = verts[iRg];
-  const tg = (vLg.abscisse === vRg.abscisse) ? 0 : (x - vLg.abscisse) / (vRg.abscisse - vLg.abscisse);
-  const fond = vLg.profondeur + tg * (vRg.profondeur - vLg.profondeur);
-  if (fond <= 0 || y >= fond) return null;
-  /* Champ de vitesse : bords (V=0) + mesurées uniquement, bathy ignorées */
-  const validForField = v => v.isBord || (v.points && v.points.some(p => !isNaN(parseFloat(p.v))));
-  let vL = null, vR = null;
-  for (let j = iLg; j >= 0; j--) { if (validForField(verts[j])) { vL = verts[j]; break; } }
-  for (let j = iRg; j < verts.length; j++) { if (validForField(verts[j])) { vR = verts[j]; break; } }
-  if (!vL && !vR) return 0;
-  if (!vL) vL = vR;
-  if (!vR) vR = vL;
-  const tv = (vL.abscisse === vR.abscisse) ? 0 : (x - vL.abscisse) / (vR.abscisse - vL.abscisse);
-  const z_rel = (fond - y) / fond;
-  /* Au bord : V=0 partout (condition aux limites). Sinon : profil mesuré. */
-  const vL_z = vL.isBord ? 0 : velAtZRel(vL, z_rel);
-  const vR_z = vR.isBord ? 0 : velAtZRel(vR, z_rel);
-  return vL_z + tv * (vR_z - vL_z);
+  return { g, Pmax, xMin, xMax };
 }
+
+// Isodromes : marching squares sur les centres de mailles, segments chaînés en polylignes
+function isolignes(g, NX, NY, niveau) {
+  const segs = [];
+  const val = (i, j) => g[j][i];
+  const interp = (a, b, va, vb) => { const t = (niveau - va) / (vb - va); return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]; };
+  for (let j = 0; j < NY - 1; j++) {
+    for (let i = 0; i < NX - 1; i++) {
+      const v0 = val(i, j), v1 = val(i+1, j), v2 = val(i+1, j+1), v3 = val(i, j+1);
+      if (isNaN(v0) || isNaN(v1) || isNaN(v2) || isNaN(v3)) continue;
+      const c = (v0 >= niveau ? 8 : 0) | (v1 >= niveau ? 4 : 0) | (v2 >= niveau ? 2 : 0) | (v3 >= niveau ? 1 : 0);
+      if (c === 0 || c === 15) continue;
+      const p0 = [i, j], p1 = [i+1, j], p2 = [i+1, j+1], p3 = [i, j+1];
+      const H = interp(p0, p1, v0, v1), R = interp(p1, p2, v1, v2), B = interp(p3, p2, v3, v2), L = interp(p0, p3, v0, v3);
+      const moy = (v0 + v1 + v2 + v3) / 4;
+      switch (c) {
+        case 1: case 14: segs.push([L, B]); break;
+        case 2: case 13: segs.push([B, R]); break;
+        case 3: case 12: segs.push([L, R]); break;
+        case 4: case 11: segs.push([H, R]); break;
+        case 6: case 9:  segs.push([H, B]); break;
+        case 7: case 8:  segs.push([L, H]); break;
+        case 5:  if (moy >= niveau) { segs.push([L, H]); segs.push([B, R]); } else { segs.push([L, B]); segs.push([H, R]); } break;
+        case 10: if (moy >= niveau) { segs.push([L, B]); segs.push([H, R]); } else { segs.push([L, H]); segs.push([B, R]); } break;
+      }
+    }
+  }
+  // Chaînage des segments par extrémités communes
+  const cle = p => p[0].toFixed(4) + ',' + p[1].toFixed(4);
+  const index = new Map();
+  segs.forEach((s, k) => [0, 1].forEach(e => {
+    const c = cle(s[e]); if (!index.has(c)) index.set(c, []); index.get(c).push(k);
+  }));
+  const vu = new Uint8Array(segs.length);
+  const lignes = [];
+  const prolonge = (ligne, bout) => {
+    for (;;) {
+      const p = bout ? ligne[ligne.length-1] : ligne[0];
+      const k = (index.get(cle(p)) || []).find(n => !vu[n]);
+      if (k === undefined) return;
+      vu[k] = 1;
+      const s = segs[k], q = cle(s[0]) === cle(p) ? s[1] : s[0];
+      if (bout) ligne.push(q); else ligne.unshift(q);
+    }
+  };
+  segs.forEach((s, k) => {
+    if (vu[k]) return;
+    vu[k] = 1;
+    const ligne = [s[0], s[1]];
+    prolonge(ligne, true); prolonge(ligne, false);
+    lignes.push(ligne);
+  });
+  return lignes;
+}
+
+function fmtV(v, dec = 2) { return v.toFixed(dec).replace('.', ','); }
 
 function renderViz() {
   const svg = document.getElementById('viz');
-  const W = 800, H = 300;
-  const padL = 58, padR = 95, padT = 22, padB = 44;
+  const W = 800, H = 330;
+  const padL = 56, padR = 92, padT = 30, padB = 46;
+  const ctl = document.getElementById('vizControls');
+  if (ctl) {
+    ctl.querySelector('[data-pref="interp"]').value = vizPrefs.interp;
+    ctl.querySelector('[data-pref="nIso"]').value = String(vizPrefs.nIso);
+  }
   const verts = state.verticales
     .filter(v => v.abscisse !== '' && v.abscisse !== null && !isNaN(parseFloat(v.abscisse)))
-    .map(v => ({
-      ...v,
-      abscisse: parseFloat(v.abscisse),
-      profondeur: parseFloat(v.profondeur) || 0,
-    }))
+    .map(v => ({ ...v, abscisse: parseFloat(v.abscisse), profondeur: parseFloat(v.profondeur) || 0 }))
     .sort((a, b) => a.abscisse - b.abscisse);
 
-  if (verts.length < 2) {
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  if (verts.length < 2 || verts[verts.length-1].abscisse <= verts[0].abscisse) {
     svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#5e6b78" font-family="IBM Plex Sans" font-size="13">Saisir au moins 2 verticales</text>`;
     return;
   }
-  const xMin = verts[0].abscisse, xMax = verts[verts.length-1].abscisse;
-  const Pmax = Math.max(...verts.map(v => v.profondeur), 0.01);
+  const spline = vizPrefs.interp === 'spline';
+  const nIso = vizPrefs.nIso;
+  const NX = 240, NY = 100;
+  const { g, Pmax, xMin, xMax } = champVitesse(verts, NX, NY, spline);
 
-  // Vmax : max parmi tous les points mesurés (et défaut 0.1 si tout vide)
   let Vmax = 0;
-  verts.forEach(v => {
+  verts.forEach(v => { if (!v.isBord) (v.points || []).forEach(p => { const x = parseFloat(p.v); if (!isNaN(x) && x > Vmax) Vmax = x; }); });
+  g.forEach(r => r.forEach(x => { if (!isNaN(x) && x > Vmax) Vmax = x; }));
+  Vmax = Math.max(0.05, Vmax);
+  const niveaux = nIso > 0 ? Array.from({ length: nIso }, (_, k) => Vmax * (k + 1) / (nIso + 1)) : [];
+  const couleur = val => {
+    if (nIso > 0) {
+      let b = 0;
+      while (b < niveaux.length && val >= niveaux[b]) b++;
+      return blueRGB((b + 0.5) / (nIso + 1));
+    }
+    return blueRGB(val / Vmax);
+  };
+
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const xS = x => padL + (x - xMin) / (xMax - xMin) * pw;
+  const yS = p => padT + p / Pmax * ph;
+
+  // Raster (canvas) du champ de vitesse
+  const cv = document.createElement('canvas');
+  cv.width = NX; cv.height = NY;
+  const cx = cv.getContext('2d');
+  const img = cx.createImageData(NX, NY);
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+    const val = g[j][i], o = (j * NX + i) * 4;
+    if (isNaN(val)) { img.data[o+3] = 0; continue; }
+    const c = couleur(val);
+    img.data[o] = c[0]; img.data[o+1] = c[1]; img.data[o+2] = c[2]; img.data[o+3] = 255;
+  }
+  cx.putImageData(img, 0, 0);
+  const raster = cv.toDataURL();
+
+  // Section mouillée (clip) et terrain
+  const bed = verts.map(v => [xS(v.abscisse), yS(v.profondeur)]);
+  const pts = a => a.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const eau = [[xS(xMin), padT], ...bed, [xS(xMax), padT]];
+  const sol = [...bed, [xS(xMax), H - padB], [xS(xMin), H - padB]];
+
+  // Isodromes et étiquettes
+  const gx = i => padL + (i + 0.5) / NX * pw, gy = j => padT + (j + 0.5) / NY * ph;
+  let isoHtml = '', isoLbl = '';
+  niveaux.forEach(nv => {
+    const lignes = isolignes(g, NX, NY, nv);
+    if (!lignes.length) return;
+    lignes.forEach(l => {
+      isoHtml += `<polyline points="${l.map(p => `${gx(p[0]).toFixed(1)},${gy(p[1]).toFixed(1)}`).join(' ')}" fill="none" stroke="#0b1014" stroke-width="0.8" stroke-opacity="0.75" stroke-linejoin="round"/>`;
+    });
+    // Étiquette sur la plus longue isodrome, au point le plus proche de son milieu
+    // situé à au moins 3 mailles du fond et de la surface (lisibilité)
+    const longue = lignes.reduce((a, b) => (b.length > a.length ? b : a));
+    const degage = q => {
+      const i = Math.round(q[0]), j = Math.round(q[1]);
+      return j >= 3 && j + 3 < NY && !isNaN(g[j + 3][i]);
+    };
+    const mil = Math.floor(longue.length / 2);
+    let p = null;
+    for (let d = 0; d <= mil && !p; d++) {
+      if (longue[mil + d] && degage(longue[mil + d])) p = longue[mil + d];
+      else if (longue[mil - d] && degage(longue[mil - d])) p = longue[mil - d];
+    }
+    if (p && longue.length >= 8) {
+      const t = fmtV(nv);
+      isoLbl += `<text x="${gx(p[0]).toFixed(1)}" y="${(gy(p[1]) + 3).toFixed(1)}" text-anchor="middle" font-family="IBM Plex Mono" font-size="9" fill="#0b1014" stroke="#f7fbff" stroke-width="2.5" paint-order="stroke" stroke-linejoin="round">${t}</text>`;
+    }
+  });
+
+  // Verticales, numéros et points de mesure
+  let vertHtml = '', ptsHtml = '';
+  verts.forEach((v, k) => {
+    const x = xS(v.abscisse);
     if (v.isBord) return;
+    const dash = v.isBathy ? '1,3' : '3,3';
+    vertHtml += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${yS(v.profondeur)}" stroke="#0b1014" stroke-width="0.7" stroke-dasharray="${dash}" opacity="0.55"/>`;
+    vertHtml += `<text x="${x}" y="${padT - 6}" text-anchor="middle" fill="${v.isBathy ? '#5e6b78' : '#8a96a3'}" font-family="IBM Plex Mono" font-size="9">${k + 1}</text>`;
+    if (v.isBathy) return;
     (v.points || []).forEach(p => {
-      const vv = parseFloat(p.v);
-      if (!isNaN(vv) && vv > Vmax) Vmax = vv;
+      const z = parseFloat(p.z_rel), vv = parseFloat(p.v);
+      if (isNaN(z) || isNaN(vv)) return;
+      ptsHtml += `<circle cx="${x.toFixed(1)}" cy="${yS(v.profondeur * (1 - z)).toFixed(1)}" r="2.6" fill="#c93434" stroke="#f7fbff" stroke-width="0.8"/>`;
     });
   });
-  Vmax = Math.max(0.1, Vmax);
 
-  const xScale = x => padL + (x - xMin) / (xMax - xMin) * (W - padL - padR);
-  const yScale = p => padT + p / Pmax * (H - padT - padB);
+  // Axes et grille
+  const nTx = 6, nTy = 4;
+  let axes = '';
+  for (let i = 0; i <= nTx; i++) {
+    const xv = xMin + (xMax - xMin) * i / nTx, x = xS(xv);
+    axes += `<line x1="${x}" y1="${H-padB}" x2="${x}" y2="${H-padB+4}" stroke="#5e6b78"/><text x="${x}" y="${H-padB+17}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Mono" font-size="10">${fmtV(xv, 1)}</text>`;
+  }
+  for (let i = 0; i <= nTy; i++) {
+    const pv = Pmax * i / nTy, y = yS(pv);
+    axes += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#232f3a" stroke-width="0.5"/>`;
+    axes += `<line x1="${padL-4}" y1="${y}" x2="${padL}" y2="${y}" stroke="#5e6b78"/><text x="${padL-7}" y="${y+3}" text-anchor="end" fill="#8a96a3" font-family="IBM Plex Mono" font-size="10">${fmtV(pv, 2)}</text>`;
+  }
 
-  // Raster d'interpolation
-  const NX = 90, NY = 36;
-  const cellW = (W - padL - padR) / NX;
-  const cellH = (H - padT - padB) / NY;
-  let cells = '';
-  for (let i = 0; i < NX; i++) {
-    for (let j = 0; j < NY; j++) {
-      const xc = xMin + (i + 0.5) / NX * (xMax - xMin);
-      const yc = (j + 0.5) / NY * Pmax;
-      const v = velAt(xc, yc, verts);
-      if (v === null) continue;
-      const color = blueScale(v / Vmax);
-      const x = padL + i * cellW;
-      const y = padT + j * cellH;
-      cells += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(cellW + 0.6).toFixed(2)}" height="${(cellH + 0.6).toFixed(2)}" fill="${color}"/>`;
+  // Légende : classes (isodromes) ou dégradé continu
+  const lx = W - padR + 22, lw = 14;
+  let leg = '';
+  if (nIso > 0) {
+    const nb = nIso + 1, hb = ph / nb;
+    for (let b = 0; b < nb; b++) {
+      const y = padT + (nb - 1 - b) * hb;
+      leg += `<rect x="${lx}" y="${y.toFixed(1)}" width="${lw}" height="${(hb + 0.3).toFixed(1)}" fill="${rgbStr(blueRGB((b + 0.5) / nb))}"/>`;
+    }
+    [0, ...niveaux, Vmax].forEach((nv, k) => {
+      const y = padT + ph - k * ph / nb;
+      leg += `<line x1="${lx + lw}" y1="${y}" x2="${lx + lw + 3}" y2="${y}" stroke="#5e6b78"/><text x="${lx + lw + 6}" y="${y + 3}" fill="#8a96a3" font-family="IBM Plex Mono" font-size="9">${fmtV(nv)}</text>`;
+    });
+  } else {
+    let st = '';
+    for (let i = 0; i <= 20; i++) st += `<stop offset="${i * 5}%" stop-color="${rgbStr(blueRGB(1 - i / 20))}"/>`;
+    leg += `<defs><linearGradient id="velGradient" x1="0" y1="0" x2="0" y2="1">${st}</linearGradient></defs>`;
+    leg += `<rect x="${lx}" y="${padT}" width="${lw}" height="${ph}" fill="url(#velGradient)"/>`;
+    for (let i = 0; i <= 5; i++) {
+      const y = padT + ph - i * ph / 5;
+      leg += `<line x1="${lx + lw}" y1="${y}" x2="${lx + lw + 3}" y2="${y}" stroke="#5e6b78"/><text x="${lx + lw + 6}" y="${y + 3}" fill="#8a96a3" font-family="IBM Plex Mono" font-size="9">${fmtV(Vmax * i / 5)}</text>`;
     }
   }
+  leg += `<rect x="${lx}" y="${padT}" width="${lw}" height="${ph}" fill="none" stroke="#34454f" stroke-width="0.5"/>`;
+  leg += `<text x="${lx + lw / 2}" y="${padT - 10}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="10">v (m/s)</text>`;
 
-  // Polygone de clip = forme du profil en travers
-  const clipPts = [
-    `${xScale(verts[0].abscisse)},${padT}`,
-    ...verts.map(v => `${xScale(v.abscisse)},${yScale(v.profondeur)}`),
-    `${xScale(verts[verts.length-1].abscisse)},${padT}`
-  ].join(' ');
-
-  // Contour du fond + verticales
-  const bedPoints = verts.map(v => `${xScale(v.abscisse)},${yScale(v.profondeur)}`).join(' ');
-  const vertLines = verts.map(v => {
-    const x = xScale(v.abscisse);
-    const yBed = yScale(v.profondeur);
-    return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${yBed}" stroke="#0b1014" stroke-width="0.6" stroke-dasharray="2,3" opacity="0.5"/>`;
-  }).join('');
-
-  // Carrés rouges aux points de mesure (style DEPJAU)
-  let measurementPoints = '';
-  verts.forEach(v => {
-    if (v.isBord) return;
-    (v.points || []).forEach(p => {
-      const z_rel = parseFloat(p.z_rel);
-      const vv = parseFloat(p.v);
-      if (isNaN(z_rel) || isNaN(vv)) return;
-      const yPos = v.profondeur * (1 - z_rel);
-      if (yPos < 0 || yPos > Pmax) return;
-      const cx = xScale(v.abscisse), cy = yScale(yPos);
-      measurementPoints += `<rect x="${cx-3.5}" y="${cy-3.5}" width="7" height="7" fill="#c93434" stroke="#0b1014" stroke-width="0.8"/>`;
-    });
-  });
-
-  // Barre d'échelle (gradient continu via SVG linearGradient)
-  const scaleX = W - padR + 18;
-  const scaleW = 16;
-  const scaleH = H - padT - padB;
-  const NScaleStops = 20;
-  let gradientStops = '';
-  for (let i = 0; i <= NScaleStops; i++) {
-    const t = i / NScaleStops;
-    gradientStops += `<stop offset="${(t*100).toFixed(0)}%" stop-color="${blueScale(1 - t)}"/>`;
-  }
-  // Étiquettes échelle
-  const NTicks = 5;
-  let scaleTicks = '';
-  for (let i = 0; i <= NTicks; i++) {
-    const v = Vmax * i / NTicks;
-    const y = padT + (NTicks - i) * scaleH / NTicks;
-    scaleTicks += `<line x1="${scaleX + scaleW}" y1="${y}" x2="${scaleX + scaleW + 3}" y2="${y}" stroke="#5e6b78"/><text x="${scaleX + scaleW + 6}" y="${y + 3}" fill="#8a96a3" font-family="IBM Plex Mono" font-size="9">${v.toFixed(2)}</text>`;
-  }
-
-  // Axes
-  const xTicks = 6;
-  const ticksHtml = Array.from({length: xTicks+1}, (_, i) => {
-    const xVal = xMin + (xMax - xMin) * i / xTicks;
-    const x = xScale(xVal);
-    return `<line x1="${x}" y1="${H-padB}" x2="${x}" y2="${H-padB+4}" stroke="#5e6b78"/><text x="${x}" y="${H-padB+18}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Mono" font-size="10">${xVal.toFixed(1)}</text>`;
-  }).join('');
-  const yTicks = 4;
-  const yTicksHtml = Array.from({length: yTicks+1}, (_, i) => {
-    const pVal = Pmax * i / yTicks;
-    const y = yScale(pVal);
-    return `<line x1="${padL-4}" y1="${y}" x2="${padL}" y2="${y}" stroke="#5e6b78"/><text x="${padL-8}" y="${y+3}" text-anchor="end" fill="#8a96a3" font-family="IBM Plex Mono" font-size="10">${pVal.toFixed(2)}</text>`;
-  }).join('');
-
-  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.innerHTML = `
     <defs>
-      <clipPath id="profileClip"><polygon points="${clipPts}"/></clipPath>
-      <linearGradient id="velGradient" x1="0" y1="0" x2="0" y2="1">${gradientStops}</linearGradient>
+      <clipPath id="profileClip"><polygon points="${pts(eau)}"/></clipPath>
+      <pattern id="hachSol" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <rect width="7" height="7" fill="#1d1a16"/><line x1="0" y1="0" x2="0" y2="7" stroke="#3b342b" stroke-width="2"/>
+      </pattern>
     </defs>
-    <g clip-path="url(#profileClip)">${cells}</g>
-    <polyline points="${bedPoints}" fill="none" stroke="#0e1620" stroke-width="2" stroke-linejoin="round"/>
-    <line x1="${xScale(verts[0].abscisse)}" y1="${padT}" x2="${xScale(verts[verts.length-1].abscisse)}" y2="${padT}" stroke="#0e1620" stroke-width="1.5"/>
-    ${vertLines}
-    ${measurementPoints}
-    <line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#5e6b78" stroke-width="0.5"/>
-    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H-padB}" stroke="#5e6b78" stroke-width="0.5"/>
-    ${ticksHtml}${yTicksHtml}
-    <text x="${(padL + W - padR)/2}" y="${H-6}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="11">Distance au bord (m)</text>
-    <text x="13" y="${(H-padB+padT)/2}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="11" transform="rotate(-90 13 ${(H-padB+padT)/2})">Profondeur (m)</text>
-    <rect x="${scaleX}" y="${padT}" width="${scaleW}" height="${scaleH}" fill="url(#velGradient)" stroke="#34454f" stroke-width="0.5"/>
-    ${scaleTicks}
-    <text x="${scaleX + scaleW/2}" y="${padT - 7}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="10">v (m/s)</text>
+    ${axes}
+    <polygon points="${pts(sol)}" fill="url(#hachSol)"/>
+    <g clip-path="url(#profileClip)">
+      <image href="${raster}" x="${padL}" y="${padT}" width="${pw}"  height="${ph}" preserveAspectRatio="none" style="image-rendering:${nIso > 0 ? 'pixelated' : 'auto'}"/>
+      ${isoHtml}
+    </g>
+    ${vertHtml}
+    <polyline points="${pts(bed)}" fill="none" stroke="#c9b48f" stroke-width="2" stroke-linejoin="round"/>
+    <line x1="${xS(xMin)}" y1="${padT}" x2="${xS(xMax)}" y2="${padT}" stroke="#56c2b1" stroke-width="1.6"/>
+    <path d="M${(xS(xMin) + 6).toFixed(1)},${padT - 7} l5,6 l5,-6 z" fill="#56c2b1"/>
+    ${ptsHtml}
+    <g clip-path="url(#profileClip)">${isoLbl}</g>
+    <line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#5e6b78" stroke-width="0.6"/>
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H-padB}" stroke="#5e6b78" stroke-width="0.6"/>
+    <text x="${padL + pw / 2}" y="${H - 8}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="11">Distance au bord (m)</text>
+    <text x="13" y="${padT + ph / 2}" text-anchor="middle" fill="#8a96a3" font-family="IBM Plex Sans" font-size="11" transform="rotate(-90 13 ${padT + ph / 2})">Profondeur (m)</text>
+    ${leg}
   `;
 }
 function renderArchive() {
@@ -1467,7 +1678,8 @@ function toggleBord(id, checked) {
   v.isBord = checked;
   if (checked) {
     v.points = [];
-    if (v.coeffRive === null || v.coeffRive === undefined) v.coeffRive = 0.67;
+    if (v.coeffRive === null || v.coeffRive === undefined) v.coeffRive = KR_DEFAUT;
+    v.krMoulinet = true;
     v.isBathy = false;
   } else {
     v.coeffRive = null;
@@ -1493,7 +1705,8 @@ function toggleBathy(id, checked) {
 function setCoeffRive(id, value) {
   const v = state.verticales.find(x => x.id === id);
   if (!v) return;
-  v.coeffRive = parseFloat(value) || 0.67;
+  v.coeffRive = parseFloat(value) || KR_DEFAUT;
+  v.krMoulinet = true;
   renderResults(); renderViz();
   debounceSave();
 }
@@ -1572,7 +1785,7 @@ function exportCSV() {
   lines.push('');
   // - Détail par verticale -
   lines.push('# DETAIL VERTICALES');
-  lines.push(['#', 'Type', 'Distance au bord (m)', 'Profondeur (m)', 'V_moy (m/s)', 'Surface partielle (m²)', 'Débit partiel (m³/s)', '% du débit', 'Coeff. rive α'].join(sep));
+  lines.push(['#', 'Type', 'Distance au bord (m)', 'Profondeur (m)', 'V_moy (m/s)', 'Surface partielle (m²)', 'Débit partiel (m³/s)', '% du débit', 'Coeff. rive k_r'].join(sep));
   r.verts.forEach((v, i) => {
     const part = r.partials[i];
     const pctQ = r.Q > 0 ? (Math.abs(part.Q) / r.Q * 100).toFixed(1) : '';
